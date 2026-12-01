@@ -86,6 +86,36 @@ class host_policy {
     }
 
     /**
+     * The embeddings of several learning paths in one query (tool_adeleautogroup, audit 01.12.2026:
+     * one query per path did not scale with the number of paths).
+     *
+     * @param int[] $learningpathids Learning path ids.
+     * @return array learning path id => list as {@see get_embeddings()}, plus 'learningpathid';
+     *     paths without an embedding are left out.
+     */
+    public static function get_embeddings_for_paths(array $learningpathids): array {
+        global $DB;
+
+        $learningpathids = array_values(array_unique(array_filter(array_map('intval', $learningpathids))));
+        $result = [];
+        foreach (array_chunk($learningpathids, 1000) as $chunk) {
+            [$insql, $params] = $DB->get_in_or_equal($chunk, SQL_PARAMS_NAMED, 'lp');
+            $rows = $DB->get_records_select(
+                'adele',
+                "learningpathid {$insql}",
+                $params,
+                'id ASC',
+                'id, course, learningpathid, participantslist, hostenrolmentmode'
+            );
+            foreach (self::normalise_embeddings($rows) as $embedding) {
+                $result[$embedding['learningpathid']][] = $embedding;
+            }
+        }
+        ksort($result);
+        return $result;
+    }
+
+    /**
      * Every embedding living in one host course.
      *
      * @param int $courseid The host course id.
