@@ -3,16 +3,16 @@ name: Moodle Plugin CI
 "on": [push, pull_request]
 
 jobs:
-  # Modern range: Moodle 5.0-5.2 on PHP 8.2. Two-job split matches
+  # Modern range: Moodle 5.0-5.3 on PHP 8.2. Two-job split matches
   # local_adele/enrol_adele's own CI (Session 002, Teil 16 — the mod_adele
   # workflow previously had a single, auto-detected-range job, which is how
   # the now-unsupported MOODLE_404_STABLE ended up being tested at all).
-  moodle500to502:
+  moodle500to503:
     uses: Wunderbyte-GmbH/catalyst-moodle-workflows/.github/workflows/ci.yml@main
     with:
       disable_release: true  # Use true if using the tag-based release workflow
 
-      moodle_branches: "MOODLE_500_STABLE MOODLE_501_STABLE MOODLE_502_STABLE"
+      moodle_branches: "MOODLE_500_STABLE MOODLE_501_STABLE MOODLE_502_STABLE MOODLE_503_STABLE"
       min_php: '8.2'
 
       # Command to install more dependencies.
