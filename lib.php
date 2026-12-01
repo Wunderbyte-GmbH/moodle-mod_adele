@@ -37,6 +37,11 @@ function adele_supports($feature) {
         case FEATURE_BACKUP_MOODLE2:
         case FEATURE_COMPLETION_TRACKS_VIEWS:
         case FEATURE_COMPLETION_HAS_RULES:
+            // Group mode and grouping of the activity (local_adele #12, #16): who
+            // sees whose progress follows them, decided on the server
+            // (\mod_adele\local\context_contract).
+        case FEATURE_GROUPS:
+        case FEATURE_GROUPINGS:
             return true;
         default:
             return null;
@@ -57,7 +62,7 @@ function adele_supports($feature) {
 function adele_add_instance($moduleinstance, $mform = null) {
     global $DB;
 
-    $moduleinstance->timecreated = time();
+    $moduleinstance->timecreated = \core\di::get(\core\clock::class)->time();
 
     // The autocomplete-multiple element in mod_form.php submits an array, but
     // some generator/import paths (e.g. tests/backup_restore_test.php) supply
@@ -66,9 +71,12 @@ function adele_add_instance($moduleinstance, $mform = null) {
     $moduleinstance->participantslist = is_array($moduleinstance->participantslist)
         ? implode(',', $moduleinstance->participantslist)
         : (string) $moduleinstance->participantslist;
+    adele_normalise_live_settings($moduleinstance);
 
     $moduleinstance->completionlearningpathfinished =
         isset($moduleinstance->completionlearningpathfinished) ? $moduleinstance->completionlearningpathfinished : 0;
+
+    adele_resolve_teacher_mode($moduleinstance, null, \context_course::instance((int) $moduleinstance->course));
 
     $id = $DB->insert_record('adele', $moduleinstance);
 
@@ -78,6 +86,47 @@ function adele_add_instance($moduleinstance, $mform = null) {
     );
 
     return $id;
+}
+
+/**
+ * The teacher access mode and its grantor of an activity being saved (local_adele
+ * #600): what may be saved is teacher_access_mode::may_save()'s decision for
+ * the person saving; whatever may not is left as stored. Who saves a teacher
+ * mode with the authority for it becomes its grantor; keeping or lowering it
+ * without that authority leaves the grantor as it was; any other mode has none.
+ *
+ * @param stdClass $moduleinstance The data being saved; changed in place.
+ * @param stdClass|null $previous The stored record (null: a new activity).
+ * @param \context $context Module context, or course context for a new activity.
+ * @return void
+ */
+function adele_resolve_teacher_mode(stdClass $moduleinstance, ?stdClass $previous, \context $context): void {
+    global $USER;
+    $modes = \mod_adele\local\teacher_access_mode::class;
+    $stored = $previous ? (string) $previous->teachercourseaccessmode : null;
+    $pathid = (int) ($moduleinstance->learningpathid ?? ($previous->learningpathid ?? 0));
+    $userid = (int) $USER->id;
+    unset($moduleinstance->teachercourseaccessgrantor);
+
+    if (!$previous) {
+        $submitted = $moduleinstance->teachercourseaccessmode ?? null;
+        $mode = $modes::may_save($submitted, null, $pathid, $userid, $context) ? $submitted : $modes::site_default();
+    } else if (!property_exists($moduleinstance, 'teachercourseaccessmode')) {
+        $mode = $stored;
+    } else if ($modes::may_save($moduleinstance->teachercourseaccessmode, $stored, $pathid, $userid, $context)) {
+        $mode = $moduleinstance->teachercourseaccessmode;
+    } else {
+        $mode = $stored;
+    }
+    $moduleinstance->teachercourseaccessmode = $mode;
+
+    if (!$modes::is_teacher_mode($mode)) {
+        $moduleinstance->teachercourseaccessgrantor = 0;
+    } else if ($modes::may_configure($mode, $pathid, $userid, $context)) {
+        $moduleinstance->teachercourseaccessgrantor = $userid;
+    } else if (!$previous) {
+        $moduleinstance->teachercourseaccessgrantor = 0;
+    }
 }
 
 /**
@@ -93,37 +142,56 @@ function adele_add_instance($moduleinstance, $mform = null) {
 function adele_update_instance($moduleinstance, $mform = null) {
     global $DB;
 
-    $moduleinstance->timemodified = time();
+    $moduleinstance->timemodified = \core\di::get(\core\clock::class)->time();
     $moduleinstance->id = $moduleinstance->instance;
 
     // The PREVIOUS state, read before the update overwrites it. Without it
     // an activity moved from learning path A to B leaves A behind entirely:
     // nothing afterwards knows that A was ever embedded here, so nobody
     // revokes the access A granted (issue #8).
-    $previous = $DB->get_record('adele', ['id' => $moduleinstance->id], 'id, course, learningpathid');
+    $previous = $DB->get_record(
+        'adele',
+        ['id' => $moduleinstance->id],
+        'id, course, learningpathid, teachercourseaccessmode, teachercourseaccessgrantor'
+    );
+    if ($previous && !empty($moduleinstance->coursemodule)) {
+        adele_resolve_teacher_mode($moduleinstance, $previous, \context_module::instance((int) $moduleinstance->coursemodule));
+    } else {
+        unset($moduleinstance->teachercourseaccessmode, $moduleinstance->teachercourseaccessgrantor);
+    }
 
     // Same defensive fix as adele_add_instance() above.
     $moduleinstance->participantslist = is_array($moduleinstance->participantslist)
         ? implode(',', $moduleinstance->participantslist)
         : (string) $moduleinstance->participantslist;
+    adele_normalise_live_settings($moduleinstance);
 
     $moduleinstance->completionlearningpathfinished =
         isset($moduleinstance->completionlearningpathfinished) ? $moduleinstance->completionlearningpathfinished : 0;
 
     $result = $DB->update_record('adele', $moduleinstance);
 
+    // Teachers' node course enrolments of this activity follow its settings:
+    // a lowered or changed mode, another path (local_adele #600, TP4).
+    if (!empty($moduleinstance->coursemodule)) {
+        \mod_adele\local\teacher_enrolment::reconcile_cm((int) $moduleinstance->coursemodule);
+    }
+
     // The course property is not guaranteed to be present on every code
     // path that reaches an update (some callers build a partial object), so
     // fall back to the stored value rather than reconcile a zero courseid.
     $courseid = $moduleinstance->course ?? $DB->get_field('adele', 'course', ['id' => $moduleinstance->id]);
-    adele_queue_host_reconcile((int) $moduleinstance->learningpathid, (int) $courseid);
+    // A saved setting is the teacher's decision, not a blip: whoever it leaves
+    // without a carrying embedding leaves the path now (decision of
+    // 2026-10-13), not after the nightly sweep and its delay.
+    adele_queue_host_reconcile((int) $moduleinstance->learningpathid, (int) $courseid, true);
 
     // Reconcile the learning path this activity no longer embeds, so the
     // access it used to justify is withdrawn now rather than at the next
     // nightly sweep. Queued for the OLD course id too, in case the activity
     // was moved between courses.
     if ($previous && (int) $previous->learningpathid !== (int) $moduleinstance->learningpathid) {
-        adele_queue_host_reconcile((int) $previous->learningpathid, (int) $previous->course);
+        adele_queue_host_reconcile((int) $previous->learningpathid, (int) $previous->course, true);
     }
 
     return $result;
@@ -143,6 +211,13 @@ function adele_delete_instance($id) {
         return false;
     }
 
+    // Deleted is gone: the teachers' node course enrolments this activity gave
+    // go with it - and only those (local_adele #600, TP4).
+    $cm = get_coursemodule_from_instance('adele', $id);
+    if ($cm) {
+        \mod_adele\local\teacher_enrolment::remove_cm((int) $cm->id);
+    }
+
     $DB->delete_records('adele', ['id' => $id]);
 
     // The host-course enrolments this embedding justified are now
@@ -151,7 +226,11 @@ function adele_delete_instance($id) {
     // alive here - it just is not embedded in this course any more. Without
     // this call the affected users keep an enrolment nobody can explain and
     // nobody can remove (issue #7).
-    adele_queue_host_reconcile((int) $exists->learningpathid, (int) $exists->course);
+    // Deleted is (cleanly) gone (decision of 2026-10-15): whoever only this
+    // embedding carried leaves the path now, with the enrolments it gave -
+    // not after the nightly sweep. A new or restored embedding starts a new
+    // subscription, which reads the learner's progress from the courses again.
+    adele_queue_host_reconcile((int) $exists->learningpathid, (int) $exists->course, true);
 
     return true;
 }
@@ -176,9 +255,11 @@ function adele_delete_instance($id) {
  *
  * @param int $learningpathid The learning path the activity embeds.
  * @param int $hostcourseid The course the activity lives in.
+ * @param bool $withdrawuncarried Also withdraw, at once, every subscription to the path that no embedding carries any more
+ *                                (a teacher's save; decision of 2026-10-13).
  * @return void
  */
-function adele_queue_host_reconcile(int $learningpathid, int $hostcourseid): void {
+function adele_queue_host_reconcile(int $learningpathid, int $hostcourseid, bool $withdrawuncarried = false): void {
     if (!$learningpathid || !$hostcourseid) {
         return;
     }
@@ -193,6 +274,8 @@ function adele_queue_host_reconcile(int $learningpathid, int $hostcourseid): voi
     $task->set_custom_data([
         'learningpathid' => $learningpathid,
         'hostcourseid' => $hostcourseid,
+        // Read by enrol_adele from 2026100727 on; older versions ignore it.
+        'withdrawuncarried' => $withdrawuncarried,
     ]);
     \core\task\manager::queue_adhoc_task($task, true);
 }
@@ -220,7 +303,11 @@ function mod_adele_cm_info_view(cm_info $cm) {
     ) {
         $alisecompatible = local_adele::get_internal_quiz_id($learningpathmod->learningpathid, $PAGE->course->id);
         $modulecontext = context_module::instance($cm->id);
-        if (has_capability('mod/adele:addinstance', $modulecontext)) {
+        $mode = \mod_adele\local\view_mode::for_context($modulecontext);
+        // The setting "Participant results" applies without groups only (decision
+        // 2026-11-22); the client's mirror of it gets the value in effect.
+        $userlist = (int) groups_get_activity_groupmode($cm) === NOGROUPS ? (int) $learningpathmod->userlist : 1;
+        if ($mode['view'] === 'teacher') {
             if ($alisecompatible['alisecompatible']) {
                 $html = $OUTPUT->render_from_template(
                     'local_adele/initview',
@@ -229,10 +316,13 @@ function mod_adele_cm_info_view(cm_info $cm) {
                     'contextid' => $modulecontext->id,
                     'quizsetting' => get_config('local_adele', 'quizsettings'),
                     'learningpath' => $learningpathmod->learningpathid,
-                    'userlist' => $learningpathmod->userlist,
+                    'userlist' => $userlist,
                     'view' => "teacher",
+                    // Without the right to change a learner's path the view is read-only (#39).
+                    'readonly' => $mode['readonly'],
                     'wwwroot' => $CFG->wwwroot,
                     'version' => $CFG->version,
+                    'pathviewsettings' => \local_adele\path_view_settings::for_template(),
                     ]
                 );
             } else {
@@ -243,7 +333,7 @@ function mod_adele_cm_info_view(cm_info $cm) {
                 </div>';
             }
             $cm->set_content($html);
-        } else if (has_capability('mod/adele:readinstance', $modulecontext)) {
+        } else if ($mode['view'] === 'student') {
             if ($alisecompatible['alisecompatible']) {
                 $html = $OUTPUT->render_from_template(
                     'local_adele/initview',
@@ -252,10 +342,11 @@ function mod_adele_cm_info_view(cm_info $cm) {
                     'contextid' => $modulecontext->id,
                     'quizsetting' => get_config('local_adele', 'quizsettings'),
                     'learningpath' => $learningpathmod->learningpathid,
-                    'userlist' => $learningpathmod->userlist,
+                    'userlist' => $userlist,
                     'view' => "student",
                     'wwwroot' => $CFG->wwwroot,
                     'version' => $CFG->version,
+                    'pathviewsettings' => \local_adele\path_view_settings::for_template(),
                     ]
                 );
             } else {
@@ -300,4 +391,20 @@ function adele_get_coursemodule_info(stdClass $coursemodule) {
     }
 
     return $result;
+}
+
+/**
+ * Live-marker settings as stored (local_adele #17): on/off as 0/1, the window
+ * in whole minutes within 1-60. Missing on an older import path: the defaults.
+ *
+ * @param stdClass $moduleinstance The data to store (changed in place).
+ * @return void
+ */
+function adele_normalise_live_settings(stdClass $moduleinstance): void {
+    $moduleinstance->livemarkers = empty($moduleinstance->livemarkers) ? 0 : 1;
+    $moduleinstance->livewindow = \mod_adele\local\live_settings::clamp_window(
+        isset($moduleinstance->livewindow) && is_numeric($moduleinstance->livewindow)
+            ? (int) $moduleinstance->livewindow
+            : \mod_adele\local\live_settings::DEFAULT_WINDOW
+    );
 }

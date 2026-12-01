@@ -36,6 +36,7 @@ require_once($CFG->dirroot . '/backup/controller/restore_controller.class.php');
 
 /**
  * Unit test for backup and restore functionality of mod_adele.
+ * @group      adele_release
  */
 final class backup_restore_test extends advanced_testcase {
     /**
@@ -61,8 +62,8 @@ final class backup_restore_test extends advanced_testcase {
             'name' => 'Test Adele Activity',
             'learningpathid' => 1,
             'view' => 1,
-            'userlist' => 0,
-            'participantslist' => '0',
+            'userlist' => 1,
+            'participantslist' => [1],
             'intro' => 'Test intro',
             'introformat' => FORMAT_HTML,
         ]);

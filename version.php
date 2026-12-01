@@ -25,15 +25,12 @@
 defined('MOODLE_INTERNAL') || die();
 
 $plugin->component = 'mod_adele';
-$plugin->supported = [405, 502];
-$plugin->release = '0.4.1';
-$plugin->version = 2026083000;
+$plugin->supported = [405, 405];
+$plugin->release = '0.8.0';
+$plugin->version = 2026120100;
 $plugin->requires = 2024100700;
-$plugin->maturity = MATURITY_ALPHA;
-// The floors must demand the siblings that actually speak host_policy: an
-// older local_adele still reads the abandoned host-course mirror table -
-// installs cleanly, never fatals, silently reconciles from a stale index.
+$plugin->maturity = MATURITY_BETA;
 $plugin->dependencies = [
-    'local_adele' => 2026082902,
-    'enrol_adele' => 2026082903,
+    'local_adele' => 2026120100,
+    'enrol_adele' => 2026120100,
 ];
