@@ -26,11 +26,11 @@ defined('MOODLE_INTERNAL') || die();
 
 $plugin->component = 'mod_adele';
 $plugin->supported = [405, 405];
-$plugin->release = '0.8.0';
-$plugin->version = 2026120200;
+$plugin->release = '0.8.1';
+$plugin->version = 2026120400;
 $plugin->requires = 2024100700;
 $plugin->maturity = MATURITY_BETA;
 $plugin->dependencies = [
-    'local_adele' => 2026120200,
-    'enrol_adele' => 2026120200,
+    'local_adele' => 2026120400,
+    'enrol_adele' => 2026120400,
 ];
